@@ -223,4 +223,63 @@ describe('Clinical, Inventory, Hospitalization & DZD Finance Flows', () => {
     expect(dischargeRes.status).toBe(200);
     expect(dischargeRes.body.status).toBe('Disponible');
   });
+
+  it('registers an owner with normalized +213 phone and links multiple animals with custom names', async () => {
+    const ownerRes = await dispatchApiRequest(
+      req('POST', '/api/owners', {
+        name: 'Meriem Boudjemaa',
+        phone: '+213 770 11 22 33',
+      }),
+      store
+    );
+    expect(ownerRes.status).toBe(201);
+    expect(ownerRes.body.phoneNormalized).toBe('+213770112233');
+    expect(ownerRes.body.animalsCount).toBe(0);
+
+    const pet1Res = await dispatchApiRequest(
+      req('POST', '/api/animals', {
+        ownerId: ownerRes.body.id,
+        name: 'Nougatine',
+        species: 'Chat',
+        breed: 'Siamois',
+      }),
+      store
+    );
+    expect(pet1Res.status).toBe(201);
+    expect(pet1Res.body.name).toBe('Nougatine');
+    expect(pet1Res.body.ownerId).toBe(ownerRes.body.id);
+    expect(pet1Res.body.ownerName).toBe('Meriem Boudjemaa');
+
+    const pet2Res = await dispatchApiRequest(
+      req('POST', '/api/animals', {
+        ownerId: ownerRes.body.id,
+        name: 'Sultan',
+        species: 'Chien',
+        breed: 'Malinois',
+      }),
+      store
+    );
+    expect(pet2Res.status).toBe(201);
+    expect(pet2Res.body.name).toBe('Sultan');
+    expect(pet2Res.body.ownerId).toBe(ownerRes.body.id);
+
+    const ownersList = await dispatchApiRequest(req('GET', '/api/owners'), store);
+    const savedOwner = ownersList.body.find((o: any) => o.id === ownerRes.body.id);
+    expect(savedOwner?.animalsCount).toBe(2);
+
+    const animalsList = await dispatchApiRequest(req('GET', '/api/animals'), store);
+    const linkedAnimals = animalsList.body.filter((a: any) => a.ownerId === ownerRes.body.id);
+    expect(linkedAnimals.map((a: any) => a.name).sort()).toEqual(['Nougatine', 'Sultan']);
+
+    // Linking to non-existent owner fails
+    const badAnimalRes = await dispatchApiRequest(
+      req('POST', '/api/animals', {
+        ownerId: 'missing-owner-id',
+        name: 'Ghost',
+        species: 'Chat',
+      }),
+      store
+    );
+    expect(badAnimalRes.status).toBe(400);
+  });
 });

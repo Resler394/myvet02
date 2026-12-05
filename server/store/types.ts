@@ -171,7 +171,38 @@ export interface ClinicStore {
     now: Date,
     clinicId?: string
   ): Promise<ClaimedReminder[]>;
+  claimReminderById(
+    clinicId: string,
+    id: string,
+    workerId: string,
+    allowedStatuses?: SmsDeliveryStatus[],
+    now?: Date
+  ): Promise<ClaimedReminder | null>;
+  claimRemindersByIds(
+    clinicId: string,
+    ids: string[],
+    workerId: string,
+    allowedStatuses?: SmsDeliveryStatus[],
+    now?: Date
+  ): Promise<ClaimedReminder[]>;
+  acquireBulkIdempotency(
+    clinicId: string,
+    idempotencyKey: string,
+    ttlMs?: number
+  ): Promise<
+    | { status: 'acquired' }
+    | { status: 'replay'; response: any }
+    | { status: 'in_progress' }
+  >;
+  completeBulkIdempotency(
+    clinicId: string,
+    idempotencyKey: string,
+    response: any,
+    ttlMs?: number
+  ): Promise<void>;
+  releaseBulkIdempotency(clinicId: string, idempotencyKey: string): Promise<void>;
   updateReminderDispatchState(
+    clinicId: string,
     id: string,
     patch: {
       status: SmsDeliveryStatus;

@@ -4,10 +4,29 @@ import { normalizeAlgerianPhone } from '../utils/phone.ts';
 export const algerianPhoneSchema = z
   .string()
   .trim()
-  .min(8, 'Numéro de téléphone invalide')
-  .max(32, 'Numéro de téléphone trop long')
-  .refine((val) => normalizeAlgerianPhone(val).isValid, {
-    message: 'Numéro algérien invalide (formats acceptés : 05/06/07 XX XX XX XX ou +213...)',
+  .superRefine((val, ctx) => {
+    if (!val) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Le numéro de téléphone est requis.',
+      });
+      return;
+    }
+    if (val.length > 32) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Numéro de téléphone trop long.',
+      });
+      return;
+    }
+    const parsed = normalizeAlgerianPhone(val);
+    if (!parsed.isValid) {
+      ctx.addIssue({
+        code: 'custom',
+        message:
+          'Numéro algérien invalide (formats acceptés : 05/06/07 XX XX XX XX ou +213 / 00213).',
+      });
+    }
   });
 
 export const isoDateSchema = z
@@ -79,6 +98,8 @@ export const animalCreateSchema = z.object({
   avatarEmoji: z.string().trim().max(16).optional(),
   medicalAlerts: z.array(medicalAlertSchema).optional().default([]),
   medicalNotes: z.string().trim().max(2000).optional().default(''),
+  vaccineName: z.string().trim().max(255).optional().default(''),
+  vaccinationDate: isoDateSchema.or(z.literal('')).optional().default(''),
 });
 
 export const animalUpdateSchema = animalCreateSchema.partial();
@@ -292,6 +313,16 @@ export const smsTestSchema = z.object({
   animalId: z.string().trim().max(64).optional(),
   message: z.string().trim().min(3, 'Le message ne peut pas être vide').max(1000),
 });
+
+export const smsBulkSendSchema = z
+  .object({
+    date: isoDateSchema.optional(),
+    reminderIds: z.array(z.string().trim().min(1).max(64)).max(200).optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  })
+  .refine((val) => Boolean(val.date) || (Array.isArray(val.reminderIds) && val.reminderIds.length > 0), {
+    message: 'Veuillez sélectionner une date ou au moins un rappel à envoyer.',
+  });
 
 export const smsWebhookSchema = z.object({
   providerMessageId: z.string().trim().min(1).max(128),

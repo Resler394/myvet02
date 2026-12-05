@@ -13,6 +13,7 @@ import {
   scheduleVaccinationReminders,
   syncAppointmentReminders,
 } from '../jobs/reminderEngine.ts';
+import { getLocalTimeParts } from '../services/sms/index.ts';
 import { requireAuth } from '../middleware/auth.ts';
 import type { ClinicStore } from '../store/index.ts';
 import {
@@ -47,6 +48,7 @@ export async function handleClinicalRoute(
       'clinic_admin',
       'veterinarian',
       'receptionist',
+      'assistant',
     ]);
     const input = parseBody(ownerCreateSchema, req.body);
     const created = await store.createOwner(auth.clinicId, input);
@@ -75,6 +77,7 @@ export async function handleClinicalRoute(
         'clinic_admin',
         'veterinarian',
         'receptionist',
+        'assistant',
       ]);
       const updates = parseBody(ownerUpdateSchema, req.body);
       const updated = await store.updateOwner(auth.clinicId, id, updates);
@@ -115,15 +118,43 @@ export async function handleClinicalRoute(
       'assistant',
     ]);
     const input = parseBody(animalCreateSchema, req.body);
-    const created = await store.createAnimal(auth.clinicId, input);
+    const { vaccineName, vaccinationDate, ...animalPayload } = input;
+    const trimmedVacDate = (vaccinationDate || '').trim();
+    const resolvedVaccineName = (vaccineName || '').trim() || 'Vaccin annuel';
+
+    if (
+      trimmedVacDate &&
+      (!animalPayload.nextVisit || animalPayload.nextVisit === 'Aucune visite planifiée')
+    ) {
+      animalPayload.nextVisit = `${trimmedVacDate} (${resolvedVaccineName})`;
+    }
+
+    const created = await store.createAnimal(auth.clinicId, animalPayload);
+    let scheduledReminders = 0;
+
+    if (trimmedVacDate) {
+      const todayIso = getLocalTimeParts(new Date(), 'Africa/Algiers').dateStr;
+      const vac = await store.createVaccination(auth.clinicId, {
+        animalId: created.id,
+        ownerId: created.ownerId,
+        vaccineName: resolvedVaccineName,
+        administeredDate: todayIso,
+        nextDueDate: trimmedVacDate,
+        veterinarian: created.veterinarian || 'Dr. Martin',
+        status: trimmedVacDate > todayIso ? 'À planifier' : 'Effectué',
+      });
+      scheduledReminders = await scheduleVaccinationReminders(store, auth.clinicId, vac.id);
+    }
+
     await store.writeAuditLog(auth.clinicId, {
       userId: auth.userId,
       userName: auth.userName,
       action: 'CREATE_ANIMAL',
       entityType: 'animal',
       entityId: created.id,
+      details: trimmedVacDate ? { vaccinationDate: trimmedVacDate, vaccineName: resolvedVaccineName, scheduledReminders } : undefined,
     });
-    return jsonOk(created, 201);
+    return jsonOk({ ...created, scheduledReminders }, 201);
   }
 
   const animalIdMatch = /^\/animals\/([^/]+)$/.exec(subPath);
@@ -218,6 +249,9 @@ export async function handleClinicalRoute(
     const auth = await requireAuth(cookieHeader, store, ['super_admin', 'clinic_admin', 'veterinarian']);
     const input = parseBody(vaccinationCreateSchema, req.body);
     const created = await store.createVaccination(auth.clinicId, input);
+    await store.updateAnimal(auth.clinicId, created.animalId, {
+      nextVisit: `${created.nextDueDate} (${created.vaccineName})`,
+    });
     const scheduledCount = await scheduleVaccinationReminders(store, auth.clinicId, created.id);
     await store.writeAuditLog(auth.clinicId, {
       userId: auth.userId,

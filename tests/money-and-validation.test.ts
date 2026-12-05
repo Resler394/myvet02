@@ -65,13 +65,23 @@ describe('Algerian Phone Normalization (+213 E.164)', () => {
     const fixe = normalizeAlgerianPhone('021 45 67 89');
     expect(fixe.isValid).toBe(true);
     expect(fixe.operator).toBe('Fixe');
+
+    const withLeadingZeroAndCountry = normalizeAlgerianPhone('+213 (0) 550 12 34 56');
+    expect(withLeadingZeroAndCountry.isValid).toBe(true);
+    expect(withLeadingZeroAndCountry.e164).toBe('+213550123456');
+
+    const arabicDigits = normalizeAlgerianPhone('٠٥٥٠١٢٣٤٥٦');
+    expect(arabicDigits.isValid).toBe(true);
+    expect(arabicDigits.e164).toBe('+213550123456');
   });
 
-  it('rejects malformed or unassigned Algerian numbers', () => {
+  it('rejects malformed, incomplete, or non-Algerian numbers', () => {
     expect(normalizeAlgerianPhone('').isValid).toBe(false);
     expect(normalizeAlgerianPhone('0555 12').isValid).toBe(false);
+    expect(normalizeAlgerianPhone('0550 12 34 5').isValid).toBe(false);
     expect(normalizeAlgerianPhone('0955 12 34 56').isValid).toBe(false);
     expect(normalizeAlgerianPhone('+33612345678').isValid).toBe(false);
+    expect(normalizeAlgerianPhone('+212612345678').isValid).toBe(false);
   });
 });
 
@@ -105,12 +115,39 @@ describe('3GPP GSM-7 / UCS-2 SMS Segmentation', () => {
 });
 
 describe('Zod Schema Validation', () => {
-  it('rejects invalid owner phones and enforces appointment endTime > startTime', () => {
-    const badOwner = ownerCreateSchema.safeParse({
-      name: 'Test Client',
-      phone: '12345',
+  it('validates owner names (>= 2 trimmed chars) and Algerian phones cleanly', () => {
+    const validLocal = ownerCreateSchema.safeParse({
+      name: '  Amina Benali  ',
+      phone: '0550 12 34 56',
     });
-    expect(badOwner.success).toBe(false);
+    expect(validLocal.success).toBe(true);
+
+    const validIntl = ownerCreateSchema.safeParse({
+      name: 'Karim Ziani',
+      phone: '00213 661 22 33 44',
+    });
+    expect(validIntl.success).toBe(true);
+
+    const shortName = ownerCreateSchema.safeParse({
+      name: ' A ',
+      phone: '0550 12 34 56',
+    });
+    expect(shortName.success).toBe(false);
+
+    const incompletePhone = ownerCreateSchema.safeParse({
+      name: 'Test Client',
+      phone: '055012',
+    });
+    expect(incompletePhone.success).toBe(false);
+    if (!incompletePhone.success) {
+      expect(incompletePhone.error.issues[0].message).toContain('Numéro algérien invalide');
+    }
+
+    const nonAlgerianPhone = ownerCreateSchema.safeParse({
+      name: 'Test Client',
+      phone: '+33612345678',
+    });
+    expect(nonAlgerianPhone.success).toBe(false);
 
     const badAppointment = appointmentCreateSchema.safeParse({
       patientId: 'nina',

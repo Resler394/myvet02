@@ -105,6 +105,10 @@ export class MemoryClinicStore implements ClinicStore {
   private smsLogs: Array<SmsLog & { clinicId: string }> = [];
   private auditLogs: Array<any> = [];
   private migrationImports = new Map<string, any>();
+  private bulkIdempotencyRecords = new Map<
+    string,
+    { state: 'in_progress' | 'completed'; expiresAt: number; response?: any }
+  >();
 
   constructor() {
     this.seedDefaults();
@@ -534,7 +538,7 @@ export class MemoryClinicStore implements ClinicStore {
       clinic_id: 'clinic-myvet-ouled-fayet',
       provider_mode: 'TEST',
       active_provider: 'Ooredoo_Business_Algeria',
-      api_key_configured: Boolean(process.env.SMS_API_KEY),
+      api_key_configured: Boolean(process.env.SMS_API_URL?.trim() && process.env.SMS_API_KEY?.trim()),
       enable_vaccination_reminders: true,
       vaccination_intervals: '7,3,1',
       enable_appointment_reminders: true,
@@ -1361,13 +1365,14 @@ export class MemoryClinicStore implements ClinicStore {
   }
 
   async getSmsConfig(clinicId: string): Promise<SmsConfig> {
+    const configured = Boolean(process.env.SMS_API_URL?.trim() && process.env.SMS_API_KEY?.trim());
     if (!this.smsConfigs.has(clinicId)) {
       this.smsConfigs.set(clinicId, {
         id: clinicId,
         clinic_id: clinicId,
         provider_mode: 'TEST',
         active_provider: 'Ooredoo_Business_Algeria',
-        api_key_configured: Boolean(process.env.SMS_API_KEY),
+        api_key_configured: configured,
         enable_vaccination_reminders: true,
         vaccination_intervals: '7,3,1',
         enable_appointment_reminders: true,
@@ -1377,7 +1382,11 @@ export class MemoryClinicStore implements ClinicStore {
         timezone: 'Africa/Algiers',
       });
     }
-    return this.smsConfigs.get(clinicId)!;
+    const existing = this.smsConfigs.get(clinicId)!;
+    return {
+      ...existing,
+      api_key_configured: configured,
+    };
   }
 
   async updateSmsConfig(clinicId: string, updates: Partial<SmsConfig>) {
@@ -1411,25 +1420,18 @@ export class MemoryClinicStore implements ClinicStore {
   async listSmsReminders(clinicId: string): Promise<SmsReminder[]> {
     return this.smsReminders
       .filter((r) => r.clinic_id === clinicId)
-      .map((r) => {
-        const o = this.owners.find((x) => x.id === r.owner_id);
-        const a = this.animals.find((x) => x.id === r.animal_id);
-        return {
-          ...r,
-          owner_name: o?.name,
-          owner_phone: o?.phone,
-          phone_normalized: o?.phoneNormalized,
-          animal_name: a?.name,
-          species: a?.species,
-        };
-      });
+      .map((r) => this.enrichClaimed(r));
   }
 
   private enrichClaimed(r: any): ClaimedReminder {
-    const o = this.owners.find((x) => x.id === r.owner_id);
-    const a = this.animals.find((x) => x.id === r.animal_id);
-    const v = r.vaccination_id ? this.vaccinations.find((x) => x.id === r.vaccination_id) : null;
-    const apt = r.appointment_id ? this.appointments.find((x) => x.id === r.appointment_id) : null;
+    const o = this.owners.find((x) => x.clinicId === r.clinic_id && x.id === r.owner_id);
+    const a = this.animals.find((x) => x.clinicId === r.clinic_id && x.id === r.animal_id);
+    const v = r.vaccination_id
+      ? this.vaccinations.find((x) => x.clinicId === r.clinic_id && x.id === r.vaccination_id)
+      : null;
+    const apt = r.appointment_id
+      ? this.appointments.find((x) => x.clinicId === r.clinic_id && x.id === r.appointment_id)
+      : null;
     return {
       ...r,
       owner_name: o?.name,
@@ -1515,8 +1517,106 @@ export class MemoryClinicStore implements ClinicStore {
     return claimed;
   }
 
-  async updateReminderDispatchState(id: string, patch: any) {
-    const r = this.smsReminders.find((x) => x.id === id);
+  async claimReminderById(
+    clinicId: string,
+    id: string,
+    workerId: string,
+    allowedStatuses: SmsDeliveryStatus[] = ['Scheduled'],
+    now: Date = new Date()
+  ): Promise<ClaimedReminder | null> {
+    const r = this.smsReminders.find(
+      (x) => x.clinic_id === clinicId && x.id === id && allowedStatuses.includes(x.status)
+    );
+    if (!r) return null;
+
+    r.status = 'Processing';
+    r.locked_at = now.toISOString();
+    r.lease_expires_at = new Date(now.getTime() + 5 * 60_000).toISOString();
+    r.worker_id = workerId;
+    return this.enrichClaimed(r);
+  }
+
+  async claimRemindersByIds(
+    clinicId: string,
+    ids: string[],
+    workerId: string,
+    allowedStatuses: SmsDeliveryStatus[] = ['Scheduled'],
+    now: Date = new Date()
+  ): Promise<ClaimedReminder[]> {
+    const uniqueIds = new Set(ids);
+    if (uniqueIds.size === 0) return [];
+
+    const nowIso = now.toISOString();
+    const leaseExpires = new Date(now.getTime() + 5 * 60_000).toISOString();
+    const claimed: ClaimedReminder[] = [];
+
+    for (const r of this.smsReminders) {
+      if (r.clinic_id !== clinicId) continue;
+      if (!uniqueIds.has(r.id)) continue;
+      if (!allowedStatuses.includes(r.status)) continue;
+
+      r.status = 'Processing';
+      r.locked_at = nowIso;
+      r.lease_expires_at = leaseExpires;
+      r.worker_id = workerId;
+      claimed.push(this.enrichClaimed(r));
+    }
+    return claimed;
+  }
+
+  async acquireBulkIdempotency(
+    clinicId: string,
+    idempotencyKey: string,
+    ttlMs = 24 * 60 * 60 * 1000
+  ): Promise<
+    | { status: 'acquired' }
+    | { status: 'replay'; response: any }
+    | { status: 'in_progress' }
+  > {
+    const mapKey = `${clinicId}:${idempotencyKey}`;
+    const nowMs = Date.now();
+    const existing = this.bulkIdempotencyRecords.get(mapKey);
+    if (existing) {
+      if (existing.expiresAt <= nowMs) {
+        this.bulkIdempotencyRecords.delete(mapKey);
+      } else if (existing.state === 'completed') {
+        return { status: 'replay', response: existing.response };
+      } else {
+        return { status: 'in_progress' };
+      }
+    }
+
+    this.bulkIdempotencyRecords.set(mapKey, {
+      state: 'in_progress',
+      expiresAt: nowMs + ttlMs,
+    });
+    return { status: 'acquired' };
+  }
+
+  async completeBulkIdempotency(
+    clinicId: string,
+    idempotencyKey: string,
+    response: any,
+    ttlMs = 24 * 60 * 60 * 1000
+  ): Promise<void> {
+    const mapKey = `${clinicId}:${idempotencyKey}`;
+    this.bulkIdempotencyRecords.set(mapKey, {
+      state: 'completed',
+      expiresAt: Date.now() + ttlMs,
+      response,
+    });
+  }
+
+  async releaseBulkIdempotency(clinicId: string, idempotencyKey: string): Promise<void> {
+    const mapKey = `${clinicId}:${idempotencyKey}`;
+    const existing = this.bulkIdempotencyRecords.get(mapKey);
+    if (existing?.state === 'in_progress') {
+      this.bulkIdempotencyRecords.delete(mapKey);
+    }
+  }
+
+  async updateReminderDispatchState(clinicId: string, id: string, patch: any) {
+    const r = this.smsReminders.find((x) => x.clinic_id === clinicId && x.id === id);
     if (!r) return;
     Object.assign(r, {
       status: patch.status,
@@ -1556,16 +1656,21 @@ export class MemoryClinicStore implements ClinicStore {
     errorDetail?: string,
     rawPayload?: Record<string, unknown>
   ) {
+    const matchedClinicId =
+      this.smsLogs.find((l) => l.provider_message_id === providerMessageId)?.clinicId ||
+      this.smsReminders.find((r) => r.provider_message_id === providerMessageId)?.clinic_id;
+    if (!matchedClinicId) return false;
+
     let touched = false;
     for (const l of this.smsLogs) {
-      if (l.provider_message_id === providerMessageId) {
+      if (l.clinicId === matchedClinicId && l.provider_message_id === providerMessageId) {
         l.status = status;
         if (rawPayload) l.provider_response = JSON.stringify(rawPayload);
         touched = true;
       }
     }
     for (const r of this.smsReminders) {
-      if (r.provider_message_id === providerMessageId) {
+      if (r.clinic_id === matchedClinicId && r.provider_message_id === providerMessageId) {
         r.status = status;
         if (errorDetail) r.last_error = errorDetail;
         touched = true;

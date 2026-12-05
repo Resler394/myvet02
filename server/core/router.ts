@@ -1,3 +1,4 @@
+import { getServerEnv } from '../config/env.ts';
 import { getClinicStore, type ClinicStore } from '../store/index.ts';
 import {
   type ApiJsonResponse,
@@ -17,6 +18,7 @@ export async function dispatchApiRequest(
   injectedStore?: ClinicStore
 ): Promise<ApiJsonResponse> {
   try {
+    getServerEnv();
     const store = injectedStore || getClinicStore();
     const cleanPath = req.path.replace(/^\/api/, '') || '/';
 

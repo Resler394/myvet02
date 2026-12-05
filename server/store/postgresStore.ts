@@ -1748,7 +1748,9 @@ export class PostgresClinicStore implements ClinicStore {
       clinic_id: r.clinic_id,
       provider_mode: r.provider_mode,
       active_provider: r.active_provider,
-      api_key_configured: Boolean(r.api_key_configured || process.env.SMS_API_KEY),
+      api_key_configured: Boolean(
+        r.api_key_configured || (process.env.SMS_API_URL?.trim() && process.env.SMS_API_KEY?.trim())
+      ),
       enable_vaccination_reminders: Boolean(r.enable_vaccination_reminders),
       vaccination_intervals: r.vaccination_intervals,
       enable_appointment_reminders: Boolean(r.enable_appointment_reminders),
@@ -1822,33 +1824,20 @@ export class PostgresClinicStore implements ClinicStore {
 
   async listSmsReminders(clinicId: string): Promise<SmsReminder[]> {
     const res = await query(
-      `SELECT r.*, o.name AS owner_name, o.phone AS owner_phone, o.phone_normalized, a.name AS animal_name, a.species
+      `SELECT r.*, o.name AS owner_name, o.phone AS owner_phone, o.phone_normalized, o.preferred_language,
+              o.sms_consent, o.email AS owner_email, a.name AS animal_name, a.species,
+              v.vaccine_name, v.next_due_date, apt.date AS appointment_date, apt.start_time AS appointment_time
        FROM sms_reminders r
-       LEFT JOIN owners o ON o.id = r.owner_id
-       LEFT JOIN animals a ON a.id = r.animal_id
+       LEFT JOIN owners o ON o.id = r.owner_id AND o.clinic_id = r.clinic_id
+       LEFT JOIN animals a ON a.id = r.animal_id AND a.clinic_id = r.clinic_id
+       LEFT JOIN vaccinations v ON v.id = r.vaccination_id AND v.clinic_id = r.clinic_id
+       LEFT JOIN appointments apt ON apt.id = r.appointment_id AND apt.clinic_id = r.clinic_id
        WHERE r.clinic_id = $1
        ORDER BY r.scheduled_at ASC`,
       [clinicId],
       clinicId
     );
-    return res.rows.map((r) => ({
-      id: r.id,
-      owner_id: r.owner_id,
-      owner_name: r.owner_name,
-      owner_phone: r.owner_phone,
-      phone_normalized: r.phone_normalized,
-      animal_id: r.animal_id,
-      animal_name: r.animal_name,
-      species: r.species,
-      reminder_type: r.reminder_type,
-      scheduled_at: new Date(r.scheduled_at).toISOString(),
-      status: r.status,
-      idempotency_key: r.idempotency_key,
-      attempts: Number(r.attempts || 0),
-      last_error: r.last_error,
-      sent_at: r.sent_at ? new Date(r.sent_at).toISOString() : null,
-      is_simulated: Boolean(r.is_simulated),
-    }));
+    return res.rows.map((r) => this.mapClaimedReminder(r));
   }
 
   async getSmsReminderById(clinicId: string, id: string): Promise<ClaimedReminder | null> {
@@ -1857,10 +1846,10 @@ export class PostgresClinicStore implements ClinicStore {
               o.sms_consent, o.email AS owner_email, a.name AS animal_name, a.species,
               v.vaccine_name, v.next_due_date, apt.date AS appointment_date, apt.start_time AS appointment_time
        FROM sms_reminders r
-       LEFT JOIN owners o ON o.id = r.owner_id
-       LEFT JOIN animals a ON a.id = r.animal_id
-       LEFT JOIN vaccinations v ON v.id = r.vaccination_id
-       LEFT JOIN appointments apt ON apt.id = r.appointment_id
+       LEFT JOIN owners o ON o.id = r.owner_id AND o.clinic_id = r.clinic_id
+       LEFT JOIN animals a ON a.id = r.animal_id AND a.clinic_id = r.clinic_id
+       LEFT JOIN vaccinations v ON v.id = r.vaccination_id AND v.clinic_id = r.clinic_id
+       LEFT JOIN appointments apt ON apt.id = r.appointment_id AND apt.clinic_id = r.clinic_id
        WHERE r.clinic_id = $1 AND r.id = $2 LIMIT 1`,
       [clinicId, id],
       clinicId
@@ -2006,37 +1995,222 @@ export class PostgresClinicStore implements ClinicStore {
                 o.sms_consent, o.email AS owner_email, a.name AS animal_name, a.species,
                 v.vaccine_name, v.next_due_date, apt.date AS appointment_date, apt.start_time AS appointment_time
          FROM sms_reminders r
-         LEFT JOIN owners o ON o.id = r.owner_id
-         LEFT JOIN animals a ON a.id = r.animal_id
-         LEFT JOIN vaccinations v ON v.id = r.vaccination_id
-         LEFT JOIN appointments apt ON apt.id = r.appointment_id
-         WHERE r.id = ANY($1::text[])`,
-        [ids]
+         LEFT JOIN owners o ON o.id = r.owner_id AND o.clinic_id = r.clinic_id
+         LEFT JOIN animals a ON a.id = r.animal_id AND a.clinic_id = r.clinic_id
+         LEFT JOIN vaccinations v ON v.id = r.vaccination_id AND v.clinic_id = r.clinic_id
+         LEFT JOIN appointments apt ON apt.id = r.appointment_id AND apt.clinic_id = r.clinic_id
+         WHERE r.id = ANY($1::text[])
+           AND ($2::text IS NULL OR r.clinic_id = $2)`,
+        [ids, clinicId || null]
       );
       return fullRes.rows.map((r) => this.mapClaimedReminder(r));
     }, clinicId);
   }
 
-  async updateReminderDispatchState(id: string, patch: any): Promise<void> {
+  async claimReminderById(
+    clinicId: string,
+    id: string,
+    workerId: string,
+    allowedStatuses: SmsDeliveryStatus[] = ['Scheduled'],
+    now: Date = new Date()
+  ): Promise<ClaimedReminder | null> {
+    const nowIso = now.toISOString();
+    const leaseExpires = new Date(now.getTime() + 5 * 60_000).toISOString();
+
+    const res = await query(
+      `WITH claimed AS (
+         UPDATE sms_reminders
+         SET status = 'Processing',
+             locked_at = $4::timestamptz,
+             lease_expires_at = $5::timestamptz,
+             worker_id = $3,
+             updated_at = NOW()
+         WHERE clinic_id = $1
+           AND id = $2
+           AND status = ANY($6::text[])
+         RETURNING *
+       )
+       SELECT r.*, o.name AS owner_name, o.phone AS owner_phone, o.phone_normalized, o.preferred_language,
+              o.sms_consent, o.email AS owner_email, a.name AS animal_name, a.species,
+              v.vaccine_name, v.next_due_date, apt.date AS appointment_date, apt.start_time AS appointment_time
+       FROM claimed r
+       LEFT JOIN owners o ON o.id = r.owner_id AND o.clinic_id = r.clinic_id
+       LEFT JOIN animals a ON a.id = r.animal_id AND a.clinic_id = r.clinic_id
+       LEFT JOIN vaccinations v ON v.id = r.vaccination_id AND v.clinic_id = r.clinic_id
+       LEFT JOIN appointments apt ON apt.id = r.appointment_id AND apt.clinic_id = r.clinic_id
+       LIMIT 1`,
+      [clinicId, id, workerId, nowIso, leaseExpires, allowedStatuses],
+      clinicId
+    );
+
+    return res.rows[0] ? this.mapClaimedReminder(res.rows[0]) : null;
+  }
+
+  async claimRemindersByIds(
+    clinicId: string,
+    ids: string[],
+    workerId: string,
+    allowedStatuses: SmsDeliveryStatus[] = ['Scheduled'],
+    now: Date = new Date()
+  ): Promise<ClaimedReminder[]> {
+    const uniqueIds = Array.from(new Set(ids));
+    if (uniqueIds.length === 0) return [];
+
+    const nowIso = now.toISOString();
+    const leaseExpires = new Date(now.getTime() + 5 * 60_000).toISOString();
+
+    const res = await query(
+      `WITH claimed AS (
+         UPDATE sms_reminders
+         SET status = 'Processing',
+             locked_at = $4::timestamptz,
+             lease_expires_at = $5::timestamptz,
+             worker_id = $3,
+             updated_at = NOW()
+         WHERE clinic_id = $1
+           AND id = ANY($2::text[])
+           AND status = ANY($6::text[])
+         RETURNING *
+       )
+       SELECT r.*, o.name AS owner_name, o.phone AS owner_phone, o.phone_normalized, o.preferred_language,
+              o.sms_consent, o.email AS owner_email, a.name AS animal_name, a.species,
+              v.vaccine_name, v.next_due_date, apt.date AS appointment_date, apt.start_time AS appointment_time
+       FROM claimed r
+       LEFT JOIN owners o ON o.id = r.owner_id AND o.clinic_id = r.clinic_id
+       LEFT JOIN animals a ON a.id = r.animal_id AND a.clinic_id = r.clinic_id
+       LEFT JOIN vaccinations v ON v.id = r.vaccination_id AND v.clinic_id = r.clinic_id
+       LEFT JOIN appointments apt ON apt.id = r.appointment_id AND apt.clinic_id = r.clinic_id
+       ORDER BY r.scheduled_at ASC`,
+      [clinicId, uniqueIds, workerId, nowIso, leaseExpires, allowedStatuses],
+      clinicId
+    );
+
+    return res.rows.map((r) => this.mapClaimedReminder(r));
+  }
+
+  private getBulkIdempotencyRowId(clinicId: string, idempotencyKey: string): string {
+    const digest = crypto
+      .createHash('sha256')
+      .update(`${clinicId}:${idempotencyKey}`)
+      .digest('hex')
+      .slice(0, 48);
+    return `idem_${digest}`;
+  }
+
+  async acquireBulkIdempotency(
+    clinicId: string,
+    idempotencyKey: string,
+    ttlMs = 24 * 60 * 60 * 1000
+  ): Promise<
+    | { status: 'acquired' }
+    | { status: 'replay'; response: any }
+    | { status: 'in_progress' }
+  > {
+    const rowId = this.getBulkIdempotencyRowId(clinicId, idempotencyKey);
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+
+    return withTransaction(async (client) => {
+      await client.query(
+        `DELETE FROM audit_logs
+         WHERE clinic_id = $1
+           AND id = $2
+           AND action = 'BULK_SMS_IDEMPOTENCY'
+           AND (
+             (details->>'expiresAt') IS NOT NULL
+             AND (details->>'expiresAt')::timestamptz <= NOW()
+           )`,
+        [clinicId, rowId]
+      );
+
+      const insertRes = await client.query(
+        `INSERT INTO audit_logs (id, clinic_id, user_id, user_name, action, entity_type, entity_id, details)
+         VALUES ($1, $2, NULL, 'Système', 'BULK_SMS_IDEMPOTENCY', 'sms_bulk_idempotency', $3, $4::jsonb)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [
+          rowId,
+          clinicId,
+          idempotencyKey.slice(0, 64),
+          JSON.stringify({ state: 'in_progress', expiresAt }),
+        ]
+      );
+
+      if ((insertRes.rowCount || 0) > 0) {
+        return { status: 'acquired' as const };
+      }
+
+      const existingRes = await client.query<{ details: any }>(
+        `SELECT details FROM audit_logs WHERE clinic_id = $1 AND id = $2 LIMIT 1`,
+        [clinicId, rowId]
+      );
+      const details = existingRes.rows[0]?.details || {};
+      if (details.state === 'completed') {
+        return { status: 'replay' as const, response: details.response };
+      }
+      return { status: 'in_progress' as const };
+    }, clinicId);
+  }
+
+  async completeBulkIdempotency(
+    clinicId: string,
+    idempotencyKey: string,
+    response: any,
+    ttlMs = 24 * 60 * 60 * 1000
+  ): Promise<void> {
+    const rowId = this.getBulkIdempotencyRowId(clinicId, idempotencyKey);
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    await query(
+      `UPDATE audit_logs
+       SET details = $3::jsonb
+       WHERE clinic_id = $1 AND id = $2`,
+      [
+        clinicId,
+        rowId,
+        JSON.stringify({
+          state: 'completed',
+          expiresAt,
+          completedAt: new Date().toISOString(),
+          response,
+        }),
+      ],
+      clinicId
+    );
+  }
+
+  async releaseBulkIdempotency(clinicId: string, idempotencyKey: string): Promise<void> {
+    const rowId = this.getBulkIdempotencyRowId(clinicId, idempotencyKey);
+    await query(
+      `DELETE FROM audit_logs
+       WHERE clinic_id = $1
+         AND id = $2
+         AND action = 'BULK_SMS_IDEMPOTENCY'
+         AND details->>'state' = 'in_progress'`,
+      [clinicId, rowId],
+      clinicId
+    );
+  }
+
+  async updateReminderDispatchState(clinicId: string, id: string, patch: any): Promise<void> {
     await query(
       `UPDATE sms_reminders
-       SET status = $2,
-           attempts = COALESCE($3, attempts),
-           scheduled_at = COALESCE($4::timestamptz, scheduled_at),
-           locked_at = $5::timestamptz,
-           lease_expires_at = $6::timestamptz,
-           worker_id = $7,
-           provider_id = COALESCE($8, provider_id),
-           provider_message_id = COALESCE($9, provider_message_id),
-           failure_type = $10,
-           is_ambiguous = COALESCE($11, is_ambiguous),
-           is_simulated = COALESCE($12, is_simulated),
-           last_error = $13,
-           sent_at = COALESCE($14::timestamptz, sent_at),
-           delivered_at = COALESCE($15::timestamptz, delivered_at),
+       SET status = $3,
+           attempts = COALESCE($4, attempts),
+           scheduled_at = COALESCE($5::timestamptz, scheduled_at),
+           locked_at = $6::timestamptz,
+           lease_expires_at = $7::timestamptz,
+           worker_id = $8,
+           provider_id = COALESCE($9, provider_id),
+           provider_message_id = COALESCE($10, provider_message_id),
+           failure_type = $11,
+           is_ambiguous = COALESCE($12, is_ambiguous),
+           is_simulated = COALESCE($13, is_simulated),
+           last_error = $14,
+           sent_at = COALESCE($15::timestamptz, sent_at),
+           delivered_at = COALESCE($16::timestamptz, delivered_at),
            updated_at = NOW()
-       WHERE id = $1`,
+       WHERE clinic_id = $1 AND id = $2`,
       [
+        clinicId,
         id,
         patch.status,
         patch.attempts ?? null,
@@ -2052,7 +2226,8 @@ export class PostgresClinicStore implements ClinicStore {
         patch.lastError ?? null,
         patch.sentAt ?? null,
         patch.deliveredAt ?? null,
-      ]
+      ],
+      clinicId
     );
   }
 
@@ -2122,23 +2297,35 @@ export class PostgresClinicStore implements ClinicStore {
     errorDetail?: string,
     rawPayload?: Record<string, unknown>
   ): Promise<boolean> {
-    const logRes = await query(
-      `UPDATE sms_logs
-       SET status = $2,
-           provider_response = COALESCE($3, provider_response)
-       WHERE provider_message_id = $1`,
-      [providerMessageId, status, rawPayload ? JSON.stringify(rawPayload) : null]
+    const lookupRes = await query<{ clinic_id: string }>(
+      `SELECT clinic_id FROM sms_logs WHERE provider_message_id = $1
+       UNION
+       SELECT clinic_id FROM sms_reminders WHERE provider_message_id = $1
+       LIMIT 1`,
+      [providerMessageId]
     );
-    const remRes = await query(
-      `UPDATE sms_reminders
-       SET status = $2,
-           last_error = COALESCE($3, last_error),
-           delivered_at = CASE WHEN $2 = 'Delivered' THEN NOW() ELSE delivered_at END,
-           updated_at = NOW()
-       WHERE provider_message_id = $1`,
-      [providerMessageId, status, errorDetail || null]
-    );
-    return (logRes.rowCount || 0) + (remRes.rowCount || 0) > 0;
+    const resolvedClinicId = lookupRes.rows[0]?.clinic_id;
+    if (!resolvedClinicId) return false;
+
+    return withTransaction(async (client) => {
+      const logRes = await client.query(
+        `UPDATE sms_logs
+         SET status = $3,
+             provider_response = COALESCE($4, provider_response)
+         WHERE clinic_id = $1 AND provider_message_id = $2`,
+        [resolvedClinicId, providerMessageId, status, rawPayload ? JSON.stringify(rawPayload) : null]
+      );
+      const remRes = await client.query(
+        `UPDATE sms_reminders
+         SET status = $3,
+             last_error = COALESCE($4, last_error),
+             delivered_at = CASE WHEN $3 = 'Delivered' THEN NOW() ELSE delivered_at END,
+             updated_at = NOW()
+         WHERE clinic_id = $1 AND provider_message_id = $2`,
+        [resolvedClinicId, providerMessageId, status, errorDetail || null]
+      );
+      return (logRes.rowCount || 0) + (remRes.rowCount || 0) > 0;
+    }, resolvedClinicId);
   }
 
   // =========================================================================

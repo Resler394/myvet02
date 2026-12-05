@@ -34,7 +34,11 @@ export function normalizeAlgerianPhone(raw: string | null | undefined): PhoneVal
     };
   }
 
-  let cleaned = raw.trim().replace(/[\s\-\.\(\)\\\/]/g, '');
+  const asciiRaw = raw
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+
+  let cleaned = asciiRaw.trim().replace(/[\s\-\.\(\)\\\/]/g, '');
 
   while (cleaned.startsWith('+213') || cleaned.startsWith('00213') || cleaned.startsWith('213')) {
     if (cleaned.startsWith('+213')) {

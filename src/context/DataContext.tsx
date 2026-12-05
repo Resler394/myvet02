@@ -35,7 +35,9 @@ interface ClinicDataContextValue {
   archiveClient: (id: string) => Promise<{ action: 'deleted' | 'archived'; reason?: string }>;
 
   // Patients
-  createPatient: (input: Partial<Patient>) => Promise<Patient>;
+  createPatient: (
+    input: Partial<Patient> & { vaccineName?: string; vaccinationDate?: string }
+  ) => Promise<Patient & { scheduledReminders?: number }>;
   updatePatient: (id: string, updates: Partial<Patient>) => Promise<Patient>;
   archivePatient: (id: string) => Promise<{ action: 'deleted' | 'archived'; reason?: string }>;
 
@@ -164,8 +166,10 @@ export const ClinicDataProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     return res;
   };
 
-  const createPatient = async (input: Partial<Patient>) => {
-    const created = await api.post<Patient>('/api/animals', input);
+  const createPatient = async (
+    input: Partial<Patient> & { vaccineName?: string; vaccinationDate?: string }
+  ) => {
+    const created = await api.post<Patient & { scheduledReminders?: number }>('/api/animals', input);
     await refreshAll();
     return created;
   };

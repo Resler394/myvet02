@@ -1,10 +1,11 @@
 import { analyzeSMSContent } from '../../shared/utils/smsSegmentation.ts';
 import { normalizeAlgerianPhone } from '../../shared/utils/phone.ts';
-import type { ClinicStore } from '../store/index.ts';
+import type { SmsConfig, SmsLog } from '../../shared/types/domain.ts';
+import type { ClaimedReminder, ClinicStore } from '../store/index.ts';
 import {
   clampToSendingWindow,
   isWithinSendingWindow,
-  renderSmsTemplate,
+  renderReminderMessage,
   resolveSmsProvider,
 } from '../services/sms/index.ts';
 import { generateId } from '../utils/crypto.ts';
@@ -14,7 +15,8 @@ const MAX_ATTEMPTS = 3;
 export async function scheduleVaccinationReminders(
   store: ClinicStore,
   clinicId: string,
-  vaccinationId: string
+  vaccinationId: string,
+  options: { now?: Date } = {}
 ): Promise<number> {
   const vac = await store.getVaccinationById(clinicId, vaccinationId);
   if (!vac) return 0;
@@ -36,24 +38,36 @@ export async function scheduleVaccinationReminders(
   const dueAnchor = new Date(`${vac.nextDueDate}T08:00:00+01:00`);
   if (Number.isNaN(dueAnchor.getTime())) return 0;
 
-  const remindersToInsert = uniqueDays.map((daysBefore) => {
-    const targetDate = new Date(dueAnchor.getTime() - daysBefore * 86_400_000);
-    const clamped = clampToSendingWindow(
-      targetDate,
-      config.sending_start_hour,
-      config.sending_end_hour,
-      config.timezone
-    );
-    return {
-      id: generateId('rem'),
-      ownerId: vac.ownerId,
-      animalId: vac.animalId,
-      vaccinationId: vac.id,
-      reminderType: `VACCINATION_${daysBefore}D`,
-      scheduledAt: clamped.toISOString(),
-      idempotencyKey: `vac-${vac.id}-${daysBefore}d-${vac.nextDueDate}`,
-    };
-  });
+  const now = options.now || new Date();
+  const nowMs = now.getTime();
+
+  const remindersToInsert = uniqueDays
+    .map((daysBefore) => {
+      const targetDate = new Date(dueAnchor.getTime() - daysBefore * 86_400_000);
+      const clamped = clampToSendingWindow(
+        targetDate,
+        config.sending_start_hour,
+        config.sending_end_hour,
+        config.timezone
+      );
+      if (clamped.getTime() < nowMs) {
+        return null;
+      }
+      return {
+        id: generateId('rem'),
+        ownerId: vac.ownerId,
+        animalId: vac.animalId,
+        vaccinationId: vac.id,
+        reminderType: `VACCINATION_${daysBefore}D`,
+        scheduledAt: clamped.toISOString(),
+        idempotencyKey: `vac-${vac.id}-${daysBefore}d-${vac.nextDueDate}`,
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  if (remindersToInsert.length === 0) {
+    return 0;
+  }
 
   return store.scheduleReminders(clinicId, remindersToInsert);
 }
@@ -102,6 +116,181 @@ export async function syncAppointmentReminders(
   ]);
 }
 
+export interface DispatchReminderResult {
+  reminderId: string;
+  outcome: 'sent' | 'deferred' | 'failed' | 'cancelled';
+  status: string;
+  isSimulated: boolean;
+  message?: string;
+  log?: SmsLog;
+  reason?: string;
+}
+
+export async function dispatchSingleReminder(
+  store: ClinicStore,
+  job: ClaimedReminder,
+  options: {
+    now?: Date;
+    customMessage?: string;
+    retryableOnFailure?: boolean;
+    config?: SmsConfig;
+  } = {}
+): Promise<DispatchReminderResult> {
+  const now = options.now || new Date();
+  const config = options.config || (await store.getSmsConfig(job.clinic_id));
+
+  if (!job.sms_consent) {
+    await store.updateReminderDispatchState(job.clinic_id, job.id, {
+      status: 'Cancelled',
+      lockedAt: null,
+      leaseExpiresAt: null,
+      workerId: null,
+      lastError: 'Consentement SMS désactivé pour ce propriétaire',
+    });
+    return {
+      reminderId: job.id,
+      outcome: 'cancelled',
+      status: 'Cancelled',
+      isSimulated: false,
+      reason: 'Consentement SMS désactivé pour ce propriétaire',
+    };
+  }
+
+  const phoneInfo = normalizeAlgerianPhone(job.phone_normalized || job.owner_phone || '');
+  if (!phoneInfo.isValid) {
+    await store.updateReminderDispatchState(job.clinic_id, job.id, {
+      status: 'Failed',
+      attempts: (job.attempts || 0) + 1,
+      lockedAt: null,
+      leaseExpiresAt: null,
+      workerId: null,
+      failureType: 'PERMANENT',
+      lastError: phoneInfo.error || 'Numéro invalide',
+    });
+    return {
+      reminderId: job.id,
+      outcome: 'failed',
+      status: 'Failed',
+      isSimulated: false,
+      reason: phoneInfo.error || 'Numéro algérien invalide',
+    };
+  }
+
+  const [templates, clinic] = await Promise.all([
+    store.listSmsTemplates(job.clinic_id),
+    store.getClinicById(job.clinic_id),
+  ]);
+
+  const message =
+    options.customMessage && options.customMessage.trim().length >= 3
+      ? options.customMessage.trim()
+      : renderReminderMessage(job, templates, clinic);
+
+  const seg = analyzeSMSContent(message);
+  const provider = resolveSmsProvider(config);
+  const attempts = (job.attempts || 0) + 1;
+
+  const dispatch = await provider.sendSms({
+    toE164: phoneInfo.e164,
+    senderId: 'MyVet',
+    message,
+    recipientName: job.owner_name || 'Client',
+    category: job.reminder_type,
+    metadata: {
+      reminderId: job.id,
+      clinicId: job.clinic_id,
+    },
+  });
+
+  const log = await store.createSmsLog(job.clinic_id, {
+    reminder_id: job.id,
+    recipient_name: job.owner_name || 'Client',
+    recipient_phone: phoneInfo.e164,
+    animal_name: job.animal_name || null,
+    category: job.reminder_type,
+    message_content: message,
+    encoding: seg.encoding,
+    segment_count: seg.segmentCount,
+    status: dispatch.status,
+    is_simulated: dispatch.isSimulated,
+    provider_name: dispatch.providerName,
+    provider_message_id: dispatch.providerMessageId,
+    provider_response: JSON.stringify(dispatch.rawResponse),
+  });
+
+  if (dispatch.success) {
+    await store.updateReminderDispatchState(job.clinic_id, job.id, {
+      status: dispatch.status,
+      attempts,
+      lockedAt: null,
+      leaseExpiresAt: null,
+      workerId: null,
+      providerId: dispatch.providerName,
+      providerMessageId: dispatch.providerMessageId,
+      isSimulated: dispatch.isSimulated,
+      lastError: null,
+      sentAt: now.toISOString(),
+      deliveredAt: dispatch.status === 'Delivered' ? now.toISOString() : null,
+    });
+    return {
+      reminderId: job.id,
+      outcome: 'sent',
+      status: dispatch.status,
+      isSimulated: dispatch.isSimulated,
+      message,
+      log,
+    };
+  }
+
+  if (options.retryableOnFailure && dispatch.failureType === 'RETRYABLE_TEMPORARY' && attempts < MAX_ATTEMPTS) {
+    const backoffMs = attempts * 5 * 60_000;
+    await store.updateReminderDispatchState(job.clinic_id, job.id, {
+      status: 'Scheduled',
+      attempts,
+      scheduledAt: new Date(now.getTime() + backoffMs).toISOString(),
+      lockedAt: null,
+      leaseExpiresAt: null,
+      workerId: null,
+      failureType: 'RETRYABLE_TEMPORARY',
+      isAmbiguous: Boolean(dispatch.isAmbiguous),
+      lastError: dispatch.errorMessage || 'Erreur temporaire passerelle',
+    });
+    return {
+      reminderId: job.id,
+      outcome: 'deferred',
+      status: 'RetryScheduled',
+      isSimulated: dispatch.isSimulated,
+      message,
+      log,
+      reason: dispatch.errorMessage,
+    };
+  }
+
+  await store.updateReminderDispatchState(job.clinic_id, job.id, {
+    status: 'Failed',
+    attempts,
+    lockedAt: null,
+    leaseExpiresAt: null,
+    workerId: null,
+    providerId: dispatch.providerName,
+    providerMessageId: dispatch.providerMessageId,
+    isSimulated: dispatch.isSimulated,
+    failureType: attempts >= MAX_ATTEMPTS ? 'MAX_ATTEMPTS' : dispatch.failureType || 'PERMANENT',
+    isAmbiguous: Boolean(dispatch.isAmbiguous),
+    lastError: dispatch.errorMessage || 'Échec d’envoi SMS',
+  });
+
+  return {
+    reminderId: job.id,
+    outcome: 'failed',
+    status: 'Failed',
+    isSimulated: dispatch.isSimulated,
+    message,
+    log,
+    reason: dispatch.errorMessage || 'Échec d’envoi SMS',
+  };
+}
+
 export interface ProcessRemindersResult {
   workerId: string;
   claimed: number;
@@ -137,17 +326,15 @@ export async function processDueReminders(
     result.processed++;
     const config = await store.getSmsConfig(job.clinic_id);
 
-    // 1. Respect owner consent
+    // 1. Respect owner consent before sending window check
     if (!job.sms_consent) {
-      await store.updateReminderDispatchState(job.id, {
-        status: 'Cancelled',
-        lockedAt: null,
-        leaseExpiresAt: null,
-        workerId: null,
-        lastError: 'Consentement SMS désactivé pour ce propriétaire',
-      });
+      const cancelledRes = await dispatchSingleReminder(store, job, { now, config });
       result.cancelled++;
-      result.details.push({ reminderId: job.id, status: 'Cancelled', reason: 'No SMS consent' });
+      result.details.push({
+        reminderId: job.id,
+        status: cancelledRes.status,
+        reason: 'No SMS consent',
+      });
       continue;
     }
 
@@ -162,7 +349,7 @@ export async function processDueReminders(
         config.sending_end_hour,
         config.timezone
       );
-      await store.updateReminderDispatchState(job.id, {
+      await store.updateReminderDispatchState(job.clinic_id, job.id, {
         status: 'Scheduled',
         scheduledAt: nextWindow.toISOString(),
         lockedAt: null,
@@ -178,122 +365,22 @@ export async function processDueReminders(
       continue;
     }
 
-    // 3. Validate Algerian phone
-    const phoneInfo = normalizeAlgerianPhone(job.phone_normalized || job.owner_phone);
-    if (!phoneInfo.isValid) {
-      await store.updateReminderDispatchState(job.id, {
-        status: 'Failed',
-        attempts: (job.attempts || 0) + 1,
-        lockedAt: null,
-        leaseExpiresAt: null,
-        workerId: null,
-        failureType: 'PERMANENT',
-        lastError: phoneInfo.error || 'Numéro invalide',
-      });
-      result.failed++;
-      result.details.push({ reminderId: job.id, status: 'Failed', reason: phoneInfo.error });
-      continue;
-    }
-
-    // 4. Load matching SMS template
-    const templates = await store.listSmsTemplates(job.clinic_id);
-    const category = job.reminder_type.startsWith('VACCINATION') ? 'VACCINATION' : 'APPOINTMENT';
-    const lang = job.preferred_language || 'fr';
-    const tpl =
-      templates.find((t) => t.category === category && t.language === lang) ||
-      templates.find((t) => t.category === category && t.is_default) ||
-      templates.find((t) => t.category === category);
-
-    const fallbackTemplate =
-      category === 'VACCINATION'
-        ? 'Cabinet My Vet: Bonjour {{ownerName}}, le rappel vaccin ({{vaccineName}}) pour {{animalName}} est prévu le {{dueDate}}. Tel: 0797 63 87 04.'
-        : 'Cabinet My Vet: Rappel de votre RDV pour {{animalName}} le {{date}} à {{time}}. Ouled Fayet. Tel: 0797 63 87 04.';
-
-    const message = renderSmsTemplate(tpl?.content || fallbackTemplate, {
-      ownerName: job.owner_name || 'Client',
-      animalName: job.animal_name || 'votre compagnon',
-      vaccineName: job.vaccine_name || 'Vaccin annuel',
-      dueDate: job.due_date || '',
-      date: job.appointment_date || '',
-      time: job.appointment_time || '',
+    const dispatched = await dispatchSingleReminder(store, job, {
+      now,
+      retryableOnFailure: true,
+      config,
     });
 
-    const seg = analyzeSMSContent(message);
-    const provider = resolveSmsProvider(config);
-    const attempts = (job.attempts || 0) + 1;
+    if (dispatched.outcome === 'sent') result.sent++;
+    else if (dispatched.outcome === 'deferred') result.deferred++;
+    else if (dispatched.outcome === 'cancelled') result.cancelled++;
+    else result.failed++;
 
-    const dispatch = await provider.sendSms({
-      toE164: phoneInfo.e164,
-      senderId: 'MyVet',
-      message,
-      recipientName: job.owner_name || 'Client',
-      category: job.reminder_type,
-      metadata: {
-        reminderId: job.id,
-        clinicId: job.clinic_id,
-      },
+    result.details.push({
+      reminderId: job.id,
+      status: dispatched.status,
+      ...(dispatched.reason ? { reason: dispatched.reason } : {}),
     });
-
-    await store.createSmsLog(job.clinic_id, {
-      reminder_id: job.id,
-      recipient_name: job.owner_name || 'Client',
-      recipient_phone: phoneInfo.e164,
-      animal_name: job.animal_name || null,
-      category: job.reminder_type,
-      message_content: message,
-      encoding: seg.encoding,
-      segment_count: seg.segmentCount,
-      status: dispatch.status,
-      is_simulated: dispatch.isSimulated,
-      provider_name: dispatch.providerName,
-      provider_message_id: dispatch.providerMessageId,
-      provider_response: JSON.stringify(dispatch.rawResponse),
-    });
-
-    if (dispatch.success) {
-      await store.updateReminderDispatchState(job.id, {
-        status: dispatch.status,
-        attempts,
-        lockedAt: null,
-        leaseExpiresAt: null,
-        workerId: null,
-        providerId: dispatch.providerName,
-        providerMessageId: dispatch.providerMessageId,
-        isSimulated: dispatch.isSimulated,
-        lastError: null,
-        sentAt: now.toISOString(),
-      });
-      result.sent++;
-      result.details.push({ reminderId: job.id, status: dispatch.status });
-    } else if (dispatch.failureType === 'RETRYABLE_TEMPORARY' && attempts < MAX_ATTEMPTS) {
-      const backoffMs = attempts * 5 * 60_000;
-      await store.updateReminderDispatchState(job.id, {
-        status: 'Scheduled',
-        attempts,
-        scheduledAt: new Date(now.getTime() + backoffMs).toISOString(),
-        lockedAt: null,
-        leaseExpiresAt: null,
-        workerId: null,
-        failureType: 'RETRYABLE_TEMPORARY',
-        isAmbiguous: Boolean(dispatch.isAmbiguous),
-        lastError: dispatch.errorMessage || 'Erreur temporaire passerelle',
-      });
-      result.deferred++;
-      result.details.push({ reminderId: job.id, status: 'RetryScheduled', reason: dispatch.errorMessage });
-    } else {
-      await store.updateReminderDispatchState(job.id, {
-        status: 'Failed',
-        attempts,
-        lockedAt: null,
-        leaseExpiresAt: null,
-        workerId: null,
-        failureType: attempts >= MAX_ATTEMPTS ? 'MAX_ATTEMPTS' : dispatch.failureType || 'PERMANENT',
-        isAmbiguous: Boolean(dispatch.isAmbiguous),
-        lastError: dispatch.errorMessage || 'Échec d’envoi SMS',
-      });
-      result.failed++;
-      result.details.push({ reminderId: job.id, status: 'Failed', reason: dispatch.errorMessage });
-    }
   }
 
   return result;

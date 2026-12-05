@@ -361,9 +361,17 @@ export interface SmsReminder {
   owner_name?: string;
   owner_phone?: string;
   phone_normalized?: string;
+  preferred_language?: 'fr' | 'ar';
+  sms_consent?: boolean;
   animal_id: string;
   animal_name?: string;
   species?: string;
+  vaccination_id?: string | null;
+  appointment_id?: string | null;
+  vaccine_name?: string | null;
+  due_date?: string | null;
+  appointment_date?: string | null;
+  appointment_time?: string | null;
   reminder_type: string;
   scheduled_at: string;
   status: SmsDeliveryStatus;

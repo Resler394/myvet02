@@ -72,8 +72,8 @@ export async function resolveSession(
     }
   }
 
-  // Dev auto-login ONLY when NODE_ENV !== 'production', AUTO_DEV_LOGIN !== 'false', and not explicitly logged out
-  if (env.autoDevLogin && cookies[DEV_LOGOUT_COOKIE_NAME] !== '1') {
+  // Dev auto-login ONLY when non-production, login not required, AUTO_DEV_LOGIN !== 'false', and not explicitly logged out
+  if (!env.isProduction && !env.requireLogin && env.autoDevLogin && cookies[DEV_LOGOUT_COOKIE_NAME] !== '1') {
     const devUser = await store.findUserById('user-dr-vet');
     if (devUser && devUser.isActive) {
       const memberships = await store.getUserMemberships(devUser.id);

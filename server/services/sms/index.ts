@@ -7,6 +7,12 @@ import { GenericHttpSmsAdapter } from './GenericHttpSmsAdapter.ts';
 export * from './types.ts';
 export { TestSMSProvider } from './TestSMSProvider.ts';
 export { GenericHttpSmsAdapter } from './GenericHttpSmsAdapter.ts';
+export {
+  renderSmsTemplate,
+  renderReminderMessage,
+  STANDARD_VACCINATION_TEMPLATE_CONTENT,
+  STANDARD_APPOINTMENT_TEMPLATE_CONTENT,
+} from '../../../shared/utils/smsTemplate.ts';
 
 export function resolveSmsProvider(config?: Partial<SmsConfig> | null): SMSProvider {
   const env = getServerEnv();
@@ -32,16 +38,6 @@ export function resolveSmsProvider(config?: Partial<SmsConfig> | null): SMSProvi
   }
 
   return new TestSMSProvider();
-}
-
-export function renderSmsTemplate(
-  templateContent: string,
-  variables: Record<string, string | number | undefined>
-): string {
-  return templateContent.replace(/\{\{(\w+)\}\}/g, (_, key: string) => {
-    const val = variables[key];
-    return val !== undefined && val !== null ? String(val) : '';
-  });
 }
 
 /**

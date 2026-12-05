@@ -240,11 +240,15 @@ export const PatientDetailsPage: React.FC = () => {
   const vaccinations = allVaccinations.filter((v) => v.animalId === patient.id);
 
   const openEditModal = () => {
+    const rawBirth = patient.birthDate && patient.birthDate !== '—' ? patient.birthDate : '';
+    const ddmmyyyy = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(rawBirth);
+    const normalizedBirth = ddmmyyyy ? `${ddmmyyyy[3]}-${ddmmyyyy[2]}-${ddmmyyyy[1]}` : rawBirth;
     setEditForm({
       name: patient.name,
       species: patient.species,
       breed: patient.breed,
       gender: patient.gender,
+      birthDate: normalizedBirth,
       weight: patient.weight,
       age: patient.age,
       color: patient.color,
@@ -613,10 +617,15 @@ export const PatientDetailsPage: React.FC = () => {
             </div>
 
             <div className="flex items-center flex-wrap gap-3 text-[13px] text-[#4A6644]">
-              <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => navigate(`/clients?search=${encodeURIComponent(patient.ownerName)}`)}
+                title={t.patientDetails.viewOwnerProfileTitle}
+                className="flex items-center gap-1.5 font-semibold text-[#254222] hover:underline cursor-pointer"
+              >
                 <User className="w-4 h-4 text-[#5E7F52]" />
-                <span className="font-medium text-[#254222]">{patient.ownerName}</span>
-              </div>
+                <span>{patient.ownerName}</span>
+              </button>
               <span className="text-[#CAE4C5]">·</span>
               <div className="flex items-center gap-1.5">
                 <Phone className="w-4 h-4 text-[#5E7F52]" />
@@ -643,6 +652,31 @@ export const PatientDetailsPage: React.FC = () => {
                 <span>WhatsApp</span>
               </button>
             </div>
+
+            {(() => {
+              const siblings = patients.filter(
+                (p) => p.ownerId === patient.ownerId && p.id !== patient.id
+              );
+              if (siblings.length === 0) return null;
+              return (
+                <div className="flex items-center flex-wrap gap-1.5 text-[12px]">
+                  <span className="font-semibold text-[#5E7F52]">
+                    {t.patientDetails.siblingAnimalsLabel}
+                  </span>
+                  {siblings.map((sib) => (
+                    <button
+                      key={sib.id}
+                      type="button"
+                      onClick={() => navigate(`/patients/${sib.id}`)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F7FAF4] hover:bg-[#CAE4C5] text-[#254222] border border-[#CAE4C5] font-semibold transition-colors cursor-pointer"
+                    >
+                      <span>{sib.avatarEmoji || (sib.species === 'Chien' ? '🐕' : '🐱')}</span>
+                      <span>{sib.name}</span>
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-y-3 gap-x-4 pt-2">
               <div>
@@ -1358,14 +1392,25 @@ export const PatientDetailsPage: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-[13px] font-semibold text-[#254222] mb-1">{t.patientDetails.formVetLabel}</label>
+              <label className="block text-[13px] font-semibold text-[#254222] mb-1">{t.patientDetails.formBirthDateLabel}</label>
               <input
-                type="text"
-                value={editForm.veterinarian || ''}
-                onChange={(e) => setEditForm({ ...editForm, veterinarian: e.target.value })}
+                type="date"
+                dir="ltr"
+                value={editForm.birthDate || ''}
+                onChange={(e) => setEditForm({ ...editForm, birthDate: e.target.value })}
                 className="w-full px-3 py-2 text-[14px] bg-white border border-[#CAE4C5] rounded-xl focus:border-[#254222] focus:outline-none text-[#254222]"
               />
             </div>
+          </div>
+
+          <div>
+            <label className="block text-[13px] font-semibold text-[#254222] mb-1">{t.patientDetails.formVetLabel}</label>
+            <input
+              type="text"
+              value={editForm.veterinarian || ''}
+              onChange={(e) => setEditForm({ ...editForm, veterinarian: e.target.value })}
+              className="w-full px-3 py-2 text-[14px] bg-white border border-[#CAE4C5] rounded-xl focus:border-[#254222] focus:outline-none text-[#254222]"
+            />
           </div>
 
           <div className="flex justify-end gap-2 pt-3 border-t border-[#CAE4C5]">
